@@ -443,6 +443,100 @@
       color: #ff6b6b;
       text-align: center;
     }
+
+    /* ============ OFFLINE OVERLAY ============ */
+    .offline-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 999;
+      background: rgba(6,11,20,0.92);
+      backdrop-filter: blur(8px);
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 16px;
+      animation: fadeIn 0.4s ease;
+    }
+    .offline-overlay.show { display: flex; }
+
+    @keyframes fadeIn {
+      from { opacity: 0; } to { opacity: 1; }
+    }
+
+    .offline-icon {
+      font-size: 64px;
+      animation: shake 1.5s ease-in-out infinite;
+    }
+
+    @keyframes shake {
+      0%,100% { transform: translateY(0); }
+      50%      { transform: translateY(-10px); }
+    }
+
+    .offline-title {
+      font-family: var(--font-display);
+      font-size: 20px;
+      font-weight: 900;
+      color: #ff4d4d;
+      letter-spacing: 2px;
+      text-align: center;
+    }
+
+    .offline-sub {
+      font-size: 13px;
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.8;
+      padding: 0 40px;
+    }
+
+    .offline-timer {
+      font-family: var(--font-display);
+      font-size: 13px;
+      color: var(--orange);
+      letter-spacing: 1px;
+    }
+
+    .offline-badge {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 20px;
+      background: rgba(255,77,77,0.12);
+      border: 1px solid rgba(255,77,77,0.3);
+      border-radius: 50px;
+    }
+
+    .offline-dot {
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: #ff4d4d;
+      animation: pulse-dot 1s ease-in-out infinite;
+    }
+
+    /* ============ TOAST NOTIF ============ */
+    .toast {
+      position: fixed;
+      bottom: 30px;
+      left: 50%;
+      transform: translateX(-50%) translateY(100px);
+      z-index: 1000;
+      padding: 12px 24px;
+      border-radius: 50px;
+      font-size: 13px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: transform 0.4s cubic-bezier(.4,0,.2,1), opacity 0.4s;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .toast.show {
+      transform: translateX(-50%) translateY(0);
+      opacity: 1;
+    }
+    .toast.online  { background: rgba(0,229,160,0.15); border: 1px solid var(--green); color: var(--green); }
+    .toast.offline { background: rgba(255,77,77,0.15);  border: 1px solid #ff4d4d;     color: #ff4d4d; }
   </style>
 </head>
 <body>
@@ -470,6 +564,24 @@
 
   <!-- ERROR BAR -->
   <div class="error-bar" id="errorBar">⚠ Tidak dapat terhubung ke Firebase</div>
+
+  <!-- OFFLINE OVERLAY -->
+  <div class="offline-overlay" id="offlineOverlay">
+    <div class="offline-icon">📡</div>
+    <div class="offline-badge">
+      <div class="offline-dot"></div>
+      <span style="font-family:var(--font-display);font-size:11px;color:#ff4d4d;letter-spacing:2px;">HARDWARE OFFLINE</span>
+    </div>
+    <div class="offline-title">ESP32 Tidak Merespons</div>
+    <div class="offline-sub">
+      Sensor DHT22 tidak mengirim data.<br/>
+      Periksa koneksi WiFi atau daya ESP32.
+    </div>
+    <div class="offline-timer" id="offlineTimer">Terakhir aktif: ——</div>
+  </div>
+
+  <!-- TOAST NOTIFIKASI -->
+  <div class="toast" id="toast"></div>
 
   <!-- HERO — TEMPERATURE -->
   <div class="hero-card">
@@ -550,16 +662,22 @@
     messagingSenderId: "547708390510",
     appId:             "1:547708390510:web:b17847368c9408860eaa7f",
     measurementId:     "G-02QL6LD3RL",
-    databaseURL:       "https://sensordht-87eb0-default-rtdb.firebaseio.com"
+    databaseURL:       "https://sensordht-87eb0-default-rtdb.asia-southeast1.firebasedatabase.app"
   };
 
   // ============ INIT ============
   const app = initializeApp(firebaseConfig);
   const db  = getDatabase(app);
 
-  // ============ HISTORY BUFFER ============
-  const MAX_HISTORY = 5;
+  // ============ CONSTANTS ============
+  const MAX_HISTORY    = 5;
+  const OFFLINE_TIMEOUT = 10000; // 10 detik tanpa data = hardware mati
+
+  // ============ STATE ============
   const history = [];
+  let lastDataTime   = null;
+  let wasOffline     = false;
+  let offlineChecker = null;
 
   // ============ HELPER: FORMAT WAKTU ============
   function nowStr() {
@@ -568,15 +686,56 @@
     return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
+  // ============ TOAST ============
+  function showToast(msg, type) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = `toast ${type} show`;
+    setTimeout(() => { t.className = `toast ${type}`; }, 3500);
+  }
+
+  // ============ OFFLINE STATE ============
+  function setOffline() {
+    if (wasOffline) return;
+    wasOffline = true;
+    document.getElementById('statusDot').className    = 'status-dot offline';
+    document.getElementById('statusText').textContent = 'Offline';
+    document.getElementById('offlineOverlay').classList.add('show');
+    showToast('⚠ ESP32 tidak merespons!', 'offline');
+    document.getElementById('offlineTimer').textContent =
+      lastDataTime ? `Terakhir aktif: ${nowStr()}` : 'Terakhir aktif: Belum ada data';
+  }
+
+  function setOnline() {
+    if (!wasOffline && lastDataTime !== null) return;
+    const isFirst = lastDataTime === null;
+    wasOffline = false;
+    document.getElementById('statusDot').className    = 'status-dot online';
+    document.getElementById('statusText').textContent = 'Live';
+    document.getElementById('offlineOverlay').classList.remove('show');
+    document.getElementById('errorBar').style.display = 'none';
+    if (!isFirst) showToast('✅ ESP32 kembali online!', 'online');
+  }
+
+  // ============ OFFLINE WATCHER ============
+  function startOfflineWatcher() {
+    if (offlineChecker) clearInterval(offlineChecker);
+    offlineChecker = setInterval(() => {
+      if (lastDataTime && Date.now() - lastDataTime > OFFLINE_TIMEOUT) {
+        setOffline();
+      }
+    }, 3000);
+  }
+
   // ============ HELPER: COMFORT STATUS ============
   function getComfort(temp, hum) {
-    if (temp < 16)                   return { emoji:'🥶', text:'Sangat Dingin',   color:'#7ad4ff' };
-    if (temp < 20)                   return { emoji:'❄️',  text:'Dingin',          color:'#7ad4ff' };
-    if (temp <= 26 && hum <= 60)     return { emoji:'😊', text:'Nyaman & Ideal',  color:'var(--green)' };
-    if (temp <= 30 && hum <= 70)     return { emoji:'🙂', text:'Cukup Nyaman',    color:'var(--green)' };
-    if (hum > 80)                    return { emoji:'💦', text:'Sangat Lembab',   color:'var(--orange)' };
-    if (temp > 35)                   return { emoji:'🥵', text:'Sangat Panas',    color:'#ff4d4d' };
-    return                                  { emoji:'😅', text:'Panas & Gerah',   color:'var(--orange)' };
+    if (temp < 16)                   return { emoji:'🥶', text:'Sangat Dingin',  color:'#7ad4ff' };
+    if (temp < 20)                   return { emoji:'❄️',  text:'Dingin',         color:'#7ad4ff' };
+    if (temp <= 26 && hum <= 60)     return { emoji:'😊', text:'Nyaman & Ideal', color:'var(--green)' };
+    if (temp <= 30 && hum <= 70)     return { emoji:'🙂', text:'Cukup Nyaman',   color:'var(--green)' };
+    if (hum > 80)                    return { emoji:'💦', text:'Sangat Lembab',  color:'var(--orange)' };
+    if (temp > 35)                   return { emoji:'🥵', text:'Sangat Panas',   color:'#ff4d4d' };
+    return                                  { emoji:'😅', text:'Panas & Gerah',  color:'var(--orange)' };
   }
 
   // ============ HELPER: HUMIDITY DESC ============
@@ -594,10 +753,9 @@
     const hum  = data.humidity;
     const hi   = data.heatIndex ?? null;
 
-    // Status dot
-    document.getElementById('statusDot').className  = 'status-dot online';
-    document.getElementById('statusText').textContent = 'Live';
-    document.getElementById('errorBar').style.display = 'none';
+    // Update state & online
+    lastDataTime = Date.now();
+    setOnline();
 
     // Timestamp
     const t = nowStr();
@@ -625,10 +783,10 @@
     // Comfort
     if (temp !== null && hum !== null) {
       const c = getComfort(temp, hum);
-      document.getElementById('comfortEmoji').textContent   = c.emoji;
+      document.getElementById('comfortEmoji').textContent = c.emoji;
       const cs = document.getElementById('comfortStatus');
-      cs.textContent   = c.text;
-      cs.style.color   = c.color;
+      cs.textContent = c.text;
+      cs.style.color = c.color;
     }
 
     // History
@@ -655,6 +813,8 @@
   }
 
   // ============ FIREBASE LISTENER ============
+  startOfflineWatcher();
+
   const sensorRef = ref(db, 'SensorDHT');
   onValue(sensorRef, (snapshot) => {
     const data = snapshot.val();
@@ -666,8 +826,7 @@
       });
     }
   }, (err) => {
-    // Error handler
-    document.getElementById('statusDot').className   = 'status-dot offline';
+    document.getElementById('statusDot').className    = 'status-dot offline';
     document.getElementById('statusText').textContent = 'Offline';
     document.getElementById('errorBar').style.display = 'block';
     console.error('Firebase error:', err);
